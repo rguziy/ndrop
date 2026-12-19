@@ -14,8 +14,10 @@ Similar in spirit to AirDrop-style sharing, but uses HTTP and E2E encryption ins
 ## Features
 
 - 🔐 End-to-end encrypted content transfer
-- 📤 Push text, files, folders, or clipboard contents from the CLI
+- 📤 Push text, files, folders, several items at once (bundle), or clipboard contents from the CLI
 - 📥 Pull shared content to stdout, system clipboard, saved file, or extracted folder
+- 🔢 Pulling never overwrites: an existing name gets a `-1`, `-2`, ... suffix
+- 🪟 Windows Explorer integration: **Send to → Ndrop** and **Pull from Ndrop**
 - 🧩 API-key-based isolation per shared buffer
 - ⚙️ Configurable with TOML, CLI flags, and environment variables
 - 🖥️ `ndropd` CLI with `init`, `start`, `stop`, and `help`
@@ -74,6 +76,9 @@ allowed_api_keys = []
 # Push a folder
 ./ndrop push ./my-folder
 
+# Push several files and folders at once (packed into one bundle)
+./ndrop push report.pdf ./photos notes.txt
+
 # Push clipboard contents
 ./ndrop push --clipboard
 
@@ -86,7 +91,7 @@ allowed_api_keys = []
 # Pull text to system clipboard
 ./ndrop pull --clipboard
 
-# Pull a file or folder to a directory
+# Pull a file, folder or bundle to a directory
 ./ndrop pull --save ./downloads/
 
 # Pull raw bytes to stdout
@@ -98,7 +103,7 @@ allowed_api_keys = []
 ### Client commands
 
 - `ndrop init` — create default client config
-- `ndrop push [text|file|folder]` — push text, a file, or a folder
+- `ndrop push [text|file|folder ...]` — push text, a file, a folder, or several files/folders as a bundle
 - `ndrop pull` — pull the latest entry
 
 ### Push options
@@ -109,7 +114,8 @@ allowed_api_keys = []
 ### Pull options
 
 - `--clipboard` — write text to the system clipboard
-- `--save <dir>` — save a file or extract a folder to a directory
+- `--save <dir>` — save a file, extract a folder or unpack a bundle into a directory; a text entry is copied to the clipboard instead
+- `--force` — overwrite an existing file instead of adding a `-N` suffix (folders are never merged)
 - `--stdout` — write raw bytes to stdout
 
 ### Server commands
@@ -119,15 +125,43 @@ allowed_api_keys = []
 - `ndropd stop` — stop the running server
 - `ndropd help` — show help
 
+### Global client flags
+
+- `--pause-on-error` — on error, wait for Enter before exiting (used by the Explorer menu so the console window does not vanish)
+
+### Bundles and name conflicts
+
+`ndrop push a.txt ./photos b.pdf` packs the items into one zip with the type `bundle`.
+Every argument must be an existing path (with a single argument that is not a path, the text is pushed as before).
+When the bundle is pulled, files are saved as files and folders as folders directly in the target directory — there is no wrapper folder.
+
+If a name already exists in the target directory, the pulled item gets a numeric suffix before the extension:
+`report.pdf` → `report-1.pdf`, `archive.tar.gz` → `archive-1.tar.gz`, folder `docs` → `docs-1`.
+`--force` overwrites existing files instead; existing folders are never merged.
+On Windows, names that Windows does not allow (`a:b`, `CON`, trailing dots) are adjusted when pulled.
+
+### Windows Explorer integration
+
+```powershell
+ndrop shell install      # adds "Send to → Ndrop" and "Pull from Ndrop" for the current user
+ndrop shell uninstall    # removes them again
+```
+
+- Select files/folders → right-click → **Show more options** → **Send to** → **Ndrop** pushes them (several items become one bundle).
+- Right-click the empty area of a folder window → **Show more options** → **Pull from Ndrop** saves the current entry into that folder; text is copied to the clipboard.
+- Uses `ndrop.exe` at the location where `shell install` was run, so move the file first and install afterwards. No administrator rights are needed.
+- The menu icon is the web UI favicon; `shell install` writes it to `~/.config/ndrop/ndrop.ico` (removed by `shell uninstall`). Explorer caches icons, so it may show up after restarting Explorer.
+- Errors keep the console window open until you press Enter; a successful run closes it right away.
+
 ### Web UI
 
 `ndropd` serves an embedded web UI at `/`.
 
 Open the server URL in a browser, enter the same API key used by the CLI, and use the page to:
 
-- pull and decrypt the latest text, file, or folder transfer locally in the browser
+- pull and decrypt the latest text, file, folder, or bundle transfer locally in the browser
 - copy pulled text to the system clipboard
-- download pulled files and folders; folders are downloaded as zip files
+- download pulled files, folders and bundles; folders and bundles are downloaded as zip files
 - push text or a file
 
 The web UI uses the browser WebCrypto API for AES-GCM encryption and decryption, so the server still stores only ciphertext. WebCrypto requires a secure browser context: use `https://` for remote deployments or `http://localhost` for local testing.

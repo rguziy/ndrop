@@ -19,6 +19,7 @@ func newPullCmd(globals *globalFlags) *cobra.Command {
 		flagClipboard bool
 		flagSaveDir   string
 		flagStdout    bool
+		flagForce     bool
 	)
 
 	cmd := &cobra.Command{
@@ -28,10 +29,18 @@ func newPullCmd(globals *globalFlags) *cobra.Command {
 
 Output options are mutually exclusive.
 
+If a file or folder with the same name already exists, the new one is saved
+with a "-1", "-2", ... suffix (report.pdf → report-1.pdf). Use --force to
+overwrite an existing file instead. Folders are never merged.
+
+With --save, a text entry is copied to the system clipboard instead.
+A bundle (several files/folders pushed together) is unpacked into the target
+directory: files become files, folders become folders.
+
 Examples:
   ndrop pull                         # text → stdout (default)
   ndrop pull --clipboard             # text → system clipboard
-  ndrop pull --save ./downloads/     # file/folder → save to directory
+  ndrop pull --save ./downloads/     # file/folder/bundle → save to directory
   ndrop pull --stdout                # raw bytes → stdout (pipe-friendly)`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cfg, err := loadConfig(globals)
@@ -58,6 +67,9 @@ Examples:
 
 			if resp == nil {
 				fmt.Fprintln(os.Stderr, "buffer is empty or expired")
+				if globals.PauseOnError {
+					waitForEnter()
+				}
 				return nil
 			}
 
@@ -77,17 +89,20 @@ Examples:
 				return writeToClipboard(plaintext)
 
 			case flagSaveDir != "":
-				return savePayload(plaintext, resp, expandHome(flagSaveDir))
+				if resp.Type == client.EntryTypeText {
+					return copyTextToClipboard(plaintext)
+				}
+				return savePayload(plaintext, resp, cleanDir(flagSaveDir), flagForce)
 
 			default:
 				// Default behaviour depends on type.
-				if resp.Type == client.EntryTypeFile || resp.Type == client.EntryTypeFolder {
-					// For files and folders default to saving in the configured dir.
+				if resp.Type == client.EntryTypeFile || resp.Type == client.EntryTypeFolder || resp.Type == client.EntryTypeBundle {
+					// For files, folders and bundles default to saving in the configured dir.
 					saveDir := cfg.Pull.DefaultSaveDir
 					if saveDir == "" {
 						saveDir = "."
 					}
-					return savePayload(plaintext, resp, expandHome(saveDir))
+					return savePayload(plaintext, resp, cleanDir(saveDir), flagForce)
 				}
 				// Text → stdout.
 				_, err = fmt.Fprint(os.Stdout, string(plaintext))
@@ -99,31 +114,61 @@ Examples:
 	cmd.Flags().BoolVar(&flagClipboard, "clipboard", false, "write text to system clipboard")
 	cmd.Flags().StringVar(&flagSaveDir, "save", "", "save file or folder to this directory")
 	cmd.Flags().BoolVar(&flagStdout, "stdout", false, "write raw bytes to stdout")
+	cmd.Flags().BoolVar(&flagForce, "force", false, "overwrite an existing file instead of adding a -N suffix")
 
 	return cmd
 }
 
-func savePayload(plaintext []byte, resp *client.PullResponse, dir string) error {
-	if resp.Type == client.EntryTypeFolder {
-		return saveFolder(plaintext, resp, dir)
+// cleanDir expands "~" and normalises a user supplied directory.
+func cleanDir(path string) string {
+	return filepath.Clean(expandHome(path))
+}
+
+// clipboardWrite is swapped out in tests.
+var clipboardWrite = writeToClipboard
+
+// copyTextToClipboard is the --save behaviour for text entries.
+func copyTextToClipboard(text []byte) error {
+	if err := clipboardWrite(text); err != nil {
+		return err
 	}
-	return saveFile(plaintext, resp, dir)
+	fmt.Fprintf(os.Stderr, "text copied to clipboard (%d bytes)\n", len(text))
+	return nil
+}
+
+func savePayload(plaintext []byte, resp *client.PullResponse, dir string, force bool) error {
+	switch resp.Type {
+	case client.EntryTypeFolder:
+		return saveFolder(plaintext, resp, dir)
+	case client.EntryTypeBundle:
+		return saveBundle(plaintext, resp, dir, force)
+	default:
+		return saveFile(plaintext, resp, dir, force)
+	}
 }
 
 // saveFile writes plaintext to dir/<name>, creating the directory if needed.
-func saveFile(plaintext []byte, resp *client.PullResponse, dir string) error {
+// An existing file is never replaced unless force is set; a "-N" suffix is
+// added to the new file's name instead.
+func saveFile(plaintext []byte, resp *client.PullResponse, dir string, force bool) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("create directory %q: %w", dir, err)
 	}
 
-	name := resp.Name
-	if name == "" {
-		name = "ndrop-download"
-	}
-	name = safeOutputName(name, "ndrop-download")
+	name := safeOutputName(resp.Name, "ndrop-download")
 
-	dest := filepath.Join(dir, name)
-	if err := os.WriteFile(dest, plaintext, 0o644); err != nil {
+	f, dest, err := createUniqueFile(dir, name, 0o644, force)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(plaintext); err != nil {
+		f.Close()
+		if !force {
+			os.Remove(dest)
+		}
+		return fmt.Errorf("write file: %w", err)
+	}
+	if err := f.Close(); err != nil {
 		return fmt.Errorf("write file: %w", err)
 	}
 
@@ -137,18 +182,11 @@ func saveFolder(plaintext []byte, resp *client.PullResponse, dir string) error {
 		return fmt.Errorf("create directory %q: %w", dir, err)
 	}
 
-	name := resp.Name
-	if name == "" {
-		name = "ndrop-folder"
-	}
-	name = safeOutputName(name, "ndrop-folder")
+	name := safeOutputName(resp.Name, "ndrop-folder")
 
-	dest, err := uniquePath(filepath.Join(dir, name))
+	dest, err := createUniqueDir(dir, name)
 	if err != nil {
 		return err
-	}
-	if err := os.MkdirAll(dest, 0o755); err != nil {
-		return fmt.Errorf("create directory %q: %w", dest, err)
 	}
 
 	if err := unzipSecure(plaintext, dest); err != nil {
@@ -159,32 +197,13 @@ func saveFolder(plaintext []byte, resp *client.PullResponse, dir string) error {
 	return nil
 }
 
-func uniquePath(base string) (string, error) {
-	if _, err := os.Stat(base); err != nil {
-		if os.IsNotExist(err) {
-			return base, nil
-		}
-		return "", fmt.Errorf("inspect destination %q: %w", base, err)
-	}
-
-	for i := 1; ; i++ {
-		candidate := fmt.Sprintf("%s-%d", base, i)
-		if _, err := os.Stat(candidate); err != nil {
-			if os.IsNotExist(err) {
-				return candidate, nil
-			}
-			return "", fmt.Errorf("inspect destination %q: %w", candidate, err)
-		}
-	}
-}
-
 func safeOutputName(name, fallback string) string {
 	name = strings.ReplaceAll(name, "\\", "/")
 	name = filepath.Base(filepath.Clean(filepath.FromSlash(name)))
 	if name == "." || name == string(os.PathSeparator) || name == "" {
 		return fallback
 	}
-	return name
+	return platformName(name)
 }
 
 func unzipSecure(data []byte, dest string) error {
@@ -199,56 +218,65 @@ func unzipSecure(data []byte, dest string) error {
 	}
 
 	for _, file := range reader.File {
-		target, err := secureZipTarget(destClean, file.Name)
-		if err != nil {
+		if err := extractZipEntry(destClean, file.Name, file); err != nil {
 			return err
-		}
-
-		mode := file.Mode()
-		if mode&os.ModeSymlink != 0 {
-			return fmt.Errorf("unsafe archive entry %q: symlinks are not allowed", file.Name)
-		}
-
-		if file.FileInfo().IsDir() {
-			if err := os.MkdirAll(target, 0o755); err != nil {
-				return fmt.Errorf("create directory %q: %w", target, err)
-			}
-			continue
-		}
-
-		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-			return fmt.Errorf("create directory %q: %w", filepath.Dir(target), err)
-		}
-
-		src, err := file.Open()
-		if err != nil {
-			return fmt.Errorf("open archive entry %q: %w", file.Name, err)
-		}
-
-		perm := mode.Perm()
-		if perm == 0 {
-			perm = 0o644
-		}
-		dst, err := os.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
-		if err != nil {
-			src.Close()
-			return fmt.Errorf("write archive entry %q: %w", file.Name, err)
-		}
-
-		_, copyErr := io.Copy(dst, src)
-		closeSrcErr := src.Close()
-		closeDstErr := dst.Close()
-		if copyErr != nil {
-			return fmt.Errorf("write archive entry %q: %w", file.Name, copyErr)
-		}
-		if closeSrcErr != nil {
-			return fmt.Errorf("close archive entry %q: %w", file.Name, closeSrcErr)
-		}
-		if closeDstErr != nil {
-			return fmt.Errorf("close file %q: %w", target, closeDstErr)
 		}
 	}
 
+	return nil
+}
+
+// extractZipEntry writes one archive entry to destClean/relName. relName is
+// validated against path traversal; existing files are never overwritten.
+func extractZipEntry(destClean, relName string, file *zip.File) error {
+	target, err := secureZipTarget(destClean, relName)
+	if err != nil {
+		return err
+	}
+
+	mode := file.Mode()
+	if mode&os.ModeSymlink != 0 {
+		return fmt.Errorf("unsafe archive entry %q: symlinks are not allowed", file.Name)
+	}
+
+	if file.FileInfo().IsDir() {
+		if err := os.MkdirAll(target, 0o755); err != nil {
+			return fmt.Errorf("create directory %q: %w", target, err)
+		}
+		return nil
+	}
+
+	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		return fmt.Errorf("create directory %q: %w", filepath.Dir(target), err)
+	}
+
+	src, err := file.Open()
+	if err != nil {
+		return fmt.Errorf("open archive entry %q: %w", file.Name, err)
+	}
+
+	perm := mode.Perm()
+	if perm == 0 {
+		perm = 0o644
+	}
+	dst, err := os.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
+	if err != nil {
+		src.Close()
+		return fmt.Errorf("write archive entry %q: %w", file.Name, err)
+	}
+
+	_, copyErr := io.Copy(dst, src)
+	closeSrcErr := src.Close()
+	closeDstErr := dst.Close()
+	if copyErr != nil {
+		return fmt.Errorf("write archive entry %q: %w", file.Name, copyErr)
+	}
+	if closeSrcErr != nil {
+		return fmt.Errorf("close archive entry %q: %w", file.Name, closeSrcErr)
+	}
+	if closeDstErr != nil {
+		return fmt.Errorf("close file %q: %w", target, closeDstErr)
+	}
 	return nil
 }
 
@@ -262,6 +290,7 @@ func secureZipTarget(dest, name string) (string, error) {
 	if cleanName == "." || cleanName == ".." || strings.HasPrefix(cleanName, ".."+string(os.PathSeparator)) {
 		return "", fmt.Errorf("unsafe archive entry %q", name)
 	}
+	cleanName = platformPath(cleanName)
 
 	target := filepath.Join(dest, cleanName)
 	targetClean, err := filepath.Abs(filepath.Clean(target))

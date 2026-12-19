@@ -146,6 +146,47 @@ func TestPushFolderOK(t *testing.T) {
 	}
 }
 
+func TestPushBundleRequiresName(t *testing.T) {
+	srv := newTestServer(t)
+	defer srv.Close()
+
+	body := validBody()
+	body["type"] = "bundle"
+	body["name"] = ""
+	body["mime"] = "application/zip"
+	resp := pushPayload(t, srv, "api-key-a", body)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 when bundle has no name, got %d", resp.StatusCode)
+	}
+}
+
+func TestPushPullBundleRoundTrip(t *testing.T) {
+	srv := newTestServer(t)
+	defer srv.Close()
+
+	body := validBody()
+	body["type"] = "bundle"
+	body["name"] = "bundle"
+	body["mime"] = "application/zip"
+	resp := pushPayload(t, srv, "api-key-a", body)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200, got %d", resp.StatusCode)
+	}
+
+	pulled := pullPayload(t, srv, "api-key-a")
+	defer pulled.Body.Close()
+	if pulled.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on pull, got %d", pulled.StatusCode)
+	}
+	var got map[string]any
+	if err := json.NewDecoder(pulled.Body).Decode(&got); err != nil {
+		t.Fatalf("decode pull response: %v", err)
+	}
+	if got["type"] != "bundle" || got["name"] != "bundle" {
+		t.Fatalf("unexpected pulled entry: %v", got)
+	}
+}
+
 // --- pull tests ---
 
 func TestPullEmpty(t *testing.T) {

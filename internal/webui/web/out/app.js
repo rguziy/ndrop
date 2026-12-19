@@ -208,13 +208,16 @@ async function pullLatest() {
          els.pullText.value = new TextDecoder().decode(plaintext);
          els.copyButton.disabled = false;
       } else {
-         const downloadName = type === "folder" && !name.toLowerCase().endsWith(".zip") ? `${name}.zip` : name;
+         const isArchive = type === "folder" || type === "bundle";
+         const downloadName = isArchive && !name.toLowerCase().endsWith(".zip") ? `${name}.zip` : name;
          lastDownload = {
             bytes: plaintext,
             mime,
             name: downloadName
          };
-         els.pullText.value = type === "folder" ?
+         els.pullText.value = type === "bundle" ?
+            "Bundle of several files and folders loaded as a zip file. Use Download to save it." :
+            type === "folder" ?
             "Folder transfer loaded as a zip file. Use Download to save it." :
             "File transfer loaded. Use Download to save it.";
          els.downloadButton.disabled = false;

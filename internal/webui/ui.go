@@ -14,6 +14,12 @@ import (
 //go:embed all:web/out
 var assets embed.FS
 
+// Favicon returns the embedded favicon.ico (a multi-size Windows icon). It is
+// reused as the icon of the Windows Explorer menu entries.
+func Favicon() ([]byte, error) {
+	return assets.ReadFile("web/out/favicon.ico")
+}
+
 // Handler serves the embedded ndrop web UI.
 func Handler() http.Handler {
 	sub, err := fs.Sub(assets, "web/out")

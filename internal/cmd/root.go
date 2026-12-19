@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"bufio"
 	"fmt"
 	"os"
 
@@ -15,6 +16,7 @@ type globalFlags struct {
 	ServerURL      string
 	APIKey         string
 	TimeoutSeconds int
+	PauseOnError   bool
 }
 
 // loadConfig is a helper used by every subcommand to build a validated config.
@@ -48,6 +50,7 @@ Push supports:
   ndrop push "text"             inline text
   ndrop push ./file             file contents
   ndrop push ./folder           folder contents
+  ndrop push a.txt ./dir b.pdf  several items as one bundle
   echo "text" | ndrop push      stdin
   ndrop push --clipboard        system clipboard text
   ndrop push -c "command"       command stdout
@@ -88,19 +91,39 @@ Environment:   NDROP_URL, NDROP_API_KEY, NDROP_TIMEOUT_SECONDS`, version.Version
 		"client timeout in seconds (overrides config, env, and default 120s)",
 	)
 
+	// Used by file-manager integrations, where the console window would
+	// otherwise close before the error can be read.
+	root.PersistentFlags().BoolVar(
+		&globals.PauseOnError, "pause-on-error", false,
+		"on error, wait for Enter before exiting (for context-menu launches)",
+	)
+
 	root.AddCommand(
 		newInitCmd(),
 		newPushCmd(globals),
 		newPullCmd(globals),
 	)
+	if shell := newShellCmd(); shell != nil {
+		root.AddCommand(shell)
+	}
 
 	return root
 }
 
+// waitForEnter keeps the console window open until the user presses Enter.
+func waitForEnter() {
+	fmt.Fprint(os.Stderr, "\nPress Enter to close...")
+	bufio.NewReader(os.Stdin).ReadString('\n')
+}
+
 // Execute runs the root command and exits on error.
 func Execute() {
-	if err := NewRootCmd().Execute(); err != nil {
+	root := NewRootCmd()
+	if err := root.Execute(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
+		if pause, _ := root.PersistentFlags().GetBool("pause-on-error"); pause {
+			waitForEnter()
+		}
 		os.Exit(1)
 	}
 }

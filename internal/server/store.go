@@ -5,13 +5,15 @@ import (
 	"time"
 )
 
-// EntryType distinguishes text, file, and folder payloads.
+// EntryType distinguishes text, file, folder, and bundle payloads.
 type EntryType string
 
 const (
 	EntryTypeText   EntryType = "text"
 	EntryTypeFile   EntryType = "file"
 	EntryTypeFolder EntryType = "folder"
+	// EntryTypeBundle is a zip of several files and/or folders pushed together.
+	EntryTypeBundle EntryType = "bundle"
 )
 
 // Entry is the value stored per bucket. All content fields come directly

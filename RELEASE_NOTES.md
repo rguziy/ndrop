@@ -1,3 +1,20 @@
+# v1.3.0 - Bundles, Safe Pulls & Windows Explorer Integration
+
+## Highlights
+
+- **Multi-item push**: `ndrop push a.txt ./photos b.pdf` packs several files and folders into one `bundle` entry (new type on client and server). Pulling it restores files as files and folders as folders, without a wrapper folder. With more than one argument every argument must be an existing path.
+- **No more silent overwrites**: when a file or folder with the same name exists, `ndrop pull` saves the new one as `name-1.ext`, `name-2.ext`, ... (`.tar.gz` and dotfiles are handled). `--force` overwrites existing files; folders are never merged.
+- **Windows-safe names**: pulled names containing characters Windows rejects, reserved device names (`CON`, `NUL`, ...) or trailing dots/spaces are adjusted instead of failing.
+- **Text with `--save`**: a text entry pulled with `--save <dir>` is copied to the clipboard instead of being written to a file named `ndrop-download`.
+- **Windows Explorer integration**: `ndrop shell install` adds *Send to → Ndrop* and *Pull from Ndrop* (folder background); `ndrop shell uninstall` removes them. Available on Windows only for now.
+- **Menu icon**: the Explorer entries use the web UI favicon (written to `ndrop.ico` next to the config by `shell install`).
+- **`--pause-on-error`**: keeps the console window open on errors, for context-menu launches.
+- **Web UI**: pulling a bundle downloads it as a zip file.
+
+## Notes
+
+- `ndropd` must be updated together with `ndrop`: older servers reject the `bundle` type.
+
 # v1.2.3 - Configurable Timeouts & Protocol Verification
 
 This release introduces granular client-side timeout controls and dynamic runtime version verification to prevent cross-version synchronization edge-cases and improve user diagnostics.

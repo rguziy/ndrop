@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"fmt"
 	"io"
-	"io/fs"
 	"mime"
 	"os"
 	"os/exec"
@@ -22,11 +21,15 @@ func newPushCmd(globals *globalFlags) *cobra.Command {
 	var flagClipboard bool
 
 	cmd := &cobra.Command{
-		Use:   "push [text | file | folder]",
+		Use:   "push [text | file | folder ...]",
 		Short: "Push content to the shared buffer",
 		Long: `Push content to the shared buffer.
 
 Input sources are mutually exclusive.
+
+With two or more paths, everything is packed into one bundle: files stay
+files and folders stay folders when it is pulled. Every argument must then be
+an existing path.
 
 Examples:
   echo "hello" | ndrop push          # stdin
@@ -34,7 +37,8 @@ Examples:
   ndrop push --clipboard              # push clipboard text
   ndrop push -c "docker ps"          # command output
   ndrop push ./archive.tar.gz        # file
-  ndrop push ./my-folder             # folder`,
+  ndrop push ./my-folder             # folder
+  ndrop push a.txt ./photos b.pdf    # bundle of several items`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cfg, err := loadConfig(globals)
 			if err != nil {
@@ -44,6 +48,7 @@ Examples:
 			var payload []byte
 			var entryType client.EntryType
 			var name, mimeType string
+			var bundleItems int
 
 			if flagClipboard && (cmdFlag != "" || len(args) > 0) {
 				return fmt.Errorf("--clipboard cannot be combined with other input sources")
@@ -66,6 +71,18 @@ Examples:
 				}
 				entryType = client.EntryTypeText
 				mimeType = "text/plain"
+
+			// Several arguments: every one must be a path; pack them into a bundle.
+			case len(args) >= 2:
+				var items int
+				payload, items, err = zipBundle(args)
+				if err != nil {
+					return err
+				}
+				entryType = client.EntryTypeBundle
+				name = bundleName
+				mimeType = "application/zip"
+				bundleItems = items
 
 			// Argument: could be a file path, folder path, or inline text
 			case len(args) == 1:
@@ -107,8 +124,6 @@ Examples:
 				entryType = client.EntryTypeText
 				mimeType = "text/plain"
 
-			default:
-				return fmt.Errorf("too many arguments")
 			}
 
 			if len(payload) == 0 {
@@ -136,6 +151,9 @@ Examples:
 
 			// Human-readable feedback.
 			switch entryType {
+			case client.EntryTypeBundle:
+				fmt.Fprintf(os.Stderr, "pushed bundle of %d items (%d bytes)\n",
+					bundleItems, len(payload))
 			case client.EntryTypeFolder:
 				fmt.Fprintf(os.Stderr, "pushed folder %q (%s, %d bytes)\n",
 					name, mimeType, len(payload))
@@ -167,64 +185,7 @@ func zipFolder(root string) ([]byte, error) {
 	zw := zip.NewWriter(&buf)
 	skippedSymlinks := 0
 
-	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		if path == root {
-			return nil
-		}
-
-		info, err := d.Info()
-		if err != nil {
-			return err
-		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			skippedSymlinks++
-			fmt.Fprintf(os.Stderr, "warning: skipping symlink %q\n", path)
-			if d.IsDir() {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-
-		rel, err := filepath.Rel(root, path)
-		if err != nil {
-			return err
-		}
-		rel = filepath.ToSlash(rel)
-
-		header, err := zip.FileInfoHeader(info)
-		if err != nil {
-			return err
-		}
-		header.Name = rel
-		if d.IsDir() {
-			header.Name += "/"
-		} else {
-			header.Method = zip.Deflate
-		}
-
-		writer, err := zw.CreateHeader(header)
-		if err != nil {
-			return err
-		}
-		if d.IsDir() {
-			return nil
-		}
-
-		file, err := os.Open(path)
-		if err != nil {
-			return err
-		}
-
-		_, copyErr := io.Copy(writer, file)
-		closeErr := file.Close()
-		if copyErr != nil {
-			return copyErr
-		}
-		return closeErr
-	})
+	err := addDir(zw, root, "", &skippedSymlinks)
 	if closeErr := zw.Close(); err == nil {
 		err = closeErr
 	}

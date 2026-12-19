@@ -1,8 +1,8 @@
 # Technical Requirements Document: ndrop
 
-**Version:** 1.1.0  
+**Version:** 1.3.0  
 **Status:** Draft  
-**Date:** 2026-06-10
+**Date:** 2026-12-19
 
 ---
 
@@ -14,7 +14,7 @@
 
 ## 2. Goals
 
-- Transfer text, files, and folders between arbitrary devices over HTTPS
+- Transfer text, files, folders, and multi-item bundles between arbitrary devices over HTTPS
 - No dependency on cloud providers (Dropbox, Google Drive, etc.)
 - Self-hosted server deployable via Docker on local machines, home labs, or VPS instances
 - Simple API-key-based isolation: one API key = one shared buffer
@@ -26,7 +26,7 @@
 - Real-time sync / watch mode
 - Clipboard history
 - Multi-user ACL or per-device API keys
-- Browser or GUI clients
+- Standalone GUI applications (the embedded web UI and the Windows Explorer menu entries are in scope)
 - OS clipboard integration for files (text only for `--clipboard`)
 
 ---
@@ -39,6 +39,7 @@
   push text                 bucket per API key             pull text
   push file                 TTL-based expiry               pull file → save
   push folder               encrypted zip blob             pull folder → extract
+  push several items        (type "bundle")                pull bundle → files + folders
 ```
 
 ### 4.1 Server
@@ -56,6 +57,7 @@
 - Reads config from `~/.config/ndrop/ndrop.toml`
 - Config values overridable via CLI flags and environment variables
 - Includes `init`, `push`, and `pull` commands
+- On Windows also `shell install` / `shell uninstall` (Explorer integration, see 8.7)
 
 ### 4.3 Web UI
 
@@ -121,8 +123,8 @@ Content-Type: application/json
 | Field    | Required | Description                                      |
 |----------|----------|--------------------------------------------------|
 | `device` | yes      | Human-readable source device name                |
-| `type`   | yes      | `text`, `file`, or `folder`                      |
-| `name`   | conditional | Original filename/folder name; required for `file` and `folder` |
+| `type`   | yes      | `text`, `file`, `folder`, or `bundle`            |
+| `name`   | conditional | Original filename/folder name; required for every type except `text` (for `bundle` it is only a label, e.g. `bundle`) |
 | `mime`   | yes      | MIME type of the original payload                |
 | `data`   | yes      | Base64-encoded AES-256-GCM ciphertext            |
 | `nonce`  | yes      | Base64-encoded 12-byte GCM nonce                 |
@@ -185,8 +187,8 @@ nonce_field = base64(nonce)
 - The server stores only `bucket_id` as a map key, not the raw API key
 - A trusted server process receives the API key per request and can enforce an allowlist
 - Replay protection is not currently in scope (TTL provides partial mitigation)
-- Folder extraction rejects archive entries that would write outside the destination directory
-- Symlinks are not included in folder transfers
+- Folder and bundle extraction reject archive entries that would write outside the destination directory (a bundle is validated completely before anything is written)
+- Symlinks are not included in folder or bundle transfers
 
 ---
 
@@ -197,7 +199,7 @@ nonce_field = base64(nonce)
 ```go
 type Entry struct {
     Device    string
-    Type      string    // "text" | "file" | "folder"
+    Type      string    // "text" | "file" | "folder" | "bundle"
     Name      string    // original filename/folder name, empty for text
     Mime      string
     Data      string    // base64 ciphertext
@@ -243,7 +245,15 @@ ndrop push ./archive.tar.gz
 
 # Folder
 ndrop push ./project-notes
+
+# Several files and folders at once (type "bundle")
+ndrop push report.pdf ./photos notes.txt
 ```
+
+With two or more arguments every argument must be an existing path. The items
+are packed into one zip whose top-level entries are the base names of the
+selected items (files as files, folders with their tree). Equal base names
+among the selected items are disambiguated with `-N` (case-insensitively).
 
 ### 8.2 Pull
 
@@ -254,12 +264,25 @@ ndrop pull
 # Write text to system clipboard
 ndrop pull --clipboard
 
-# Save file or extract folder to directory
+# Save file, extract folder, or unpack bundle into a directory
+# (a text entry is copied to the clipboard instead)
 ndrop pull --save ./downloads/
+
+# Overwrite an existing file instead of adding a -N suffix
+ndrop pull --save ./downloads/ --force
 
 # Write raw bytes to stdout (pipe-friendly)
 ndrop pull --stdout
 ```
+
+Name conflicts: an existing file or folder is never replaced. The pulled item
+gets `-N` inserted before the extension (`report.pdf` → `report-1.pdf`,
+`archive.tar.gz` → `archive-1.tar.gz`) or appended to a folder name (`docs-1`).
+The name is reserved atomically (`O_EXCL` / `mkdir`). `--force` overwrites files;
+folders are never merged. A bundle is unpacked item by item with the same rule,
+without a wrapper folder. On Windows, path components that Windows rejects are
+adjusted (forbidden characters → `_`, reserved device names prefixed with `_`,
+trailing dots/spaces removed).
 
 ### 8.3 Client Init
 
@@ -295,6 +318,8 @@ If `ndropd` is run with no arguments, it prints help.
 --config   path to config file (default: ~/.config/ndrop/ndrop.toml)
 --server   server URL (overrides config and NDROP_URL)
 --api-key  API key (overrides config and NDROP_API_KEY)
+--timeout  client timeout in seconds
+--pause-on-error  on error, wait for Enter before exiting (context-menu launches)
 ```
 
 ### 8.6 Web UI
@@ -303,7 +328,21 @@ If `ndropd` is run with no arguments, it prints help.
 ndropd start
 ```
 
-Open the server URL in a browser. The web UI uses the API key as its password and performs encryption/decryption in the browser with WebCrypto. Pulling a `folder` entry downloads the encrypted zip payload as a zip file after local decryption.
+Open the server URL in a browser. The web UI uses the API key as its password and performs encryption/decryption in the browser with WebCrypto. Pulling a `folder` or `bundle` entry downloads the zip payload as a zip file after local decryption. Pushing several items from the web UI is not supported.
+
+### 8.7 Windows Explorer Integration
+
+```powershell
+ndrop shell install
+ndrop shell uninstall
+```
+
+- `Send to → Ndrop`: a shortcut `Ndrop.lnk` in `%APPDATA%\Microsoft\Windows\SendTo` running `ndrop.exe push --pause-on-error`. Explorer appends all selected paths to one invocation, which is what makes multi-select push a single bundle. The shortcut is created through PowerShell (`WScript.Shell`) at install time.
+- `Pull from Ndrop`: `HKCU\Software\Classes\Directory\Background\shell\Ndrop`, running `ndrop.exe pull --save "%V\." --pause-on-error` for the folder whose empty area was right-clicked.
+- Both entries use the web UI favicon as icon; `shell install` writes it to `ndrop.ico` next to the client config and `shell uninstall` removes it.
+- cobra's "started from Explorer" check (mousetrap) is disabled when the process has arguments, because Explorer is the parent process of both entries; a double click without arguments still prints the hint.
+- Per-user, no administrator rights. On Windows 11 both entries are under "Show more options".
+- The commands exist only in Windows builds; other platforms are not supported yet.
 
 ---
 

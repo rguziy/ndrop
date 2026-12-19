@@ -22,6 +22,8 @@ const (
 	EntryTypeText   EntryType = "text"
 	EntryTypeFile   EntryType = "file"
 	EntryTypeFolder EntryType = "folder"
+	// EntryTypeBundle is several files and/or folders packed into one zip.
+	EntryTypeBundle EntryType = "bundle"
 )
 
 // PushRequest is the JSON body sent to POST /push.
